@@ -1,0 +1,17 @@
+<Project>
+
+    <!--
+      Settings that apply to every project in the repository.
+      AOT/trim strictness is deliberately NOT here: it lives in DeFUSE.csproj only, because the
+      ABI layout tests reflect over the assembly and the trim analyzer would flag them.
+    -->
+    <PropertyGroup>
+        <TargetFramework>net8.0</TargetFramework>
+        <LangVersion>latest</LangVersion>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+    </PropertyGroup>
+
+</Project>
