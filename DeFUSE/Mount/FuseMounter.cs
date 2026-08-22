@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using DeFUSE.Interop;
+using Microsoft.Extensions.Logging;
 
 namespace DeFUSE.Mount;
 
@@ -27,14 +28,16 @@ public static class FuseMounter
     /// <summary>Mounts a filesystem at <paramref name="mountPoint"/>.</summary>
     /// <param name="mountPoint">An existing directory to mount on.</param>
     /// <param name="options">Kernel mount options. Defaults to none.</param>
+    /// <param name="logger">Optional log sink, used only during teardown.</param>
     /// <exception cref="DirectoryNotFoundException">The mount point does not exist.</exception>
     /// <exception cref="ExternalException">libfuse could not create or mount the session.</exception>
-    public static FuseMount Mount(string mountPoint, MountOptions? options = null)
+    public static FuseMount Mount(string mountPoint, FuseMountOptions? options = null,
+        ILogger? logger = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(mountPoint);
 
-        var arguments = (options ?? MountOptions.Default).ToArgumentArray();
-        return Mount(mountPoint, arguments);
+        var arguments = (options ?? FuseMountOptions.Default).ToArgumentArray();
+        return Mount(mountPoint, arguments, logger);
     }
 
     /// <summary>
@@ -46,7 +49,13 @@ public static class FuseMounter
     /// Arguments <i>after</i> the program name, such as <c>["-o", "allow_other"]</c>. The program
     /// name is prepended internally and must not be included.
     /// </param>
-    public static FuseMount Mount(string mountPoint, string[] arguments)
+    /// <param name="logger">Optional log sink, used only during teardown.</param>
+    /// <remarks>
+    /// <see cref="FuseMount.Acl"/> is recovered from <paramref name="arguments"/>, so an
+    /// <c>allow_other</c> or <c>allow_root</c> passed this way is enforced exactly as the modelled
+    /// option would be.
+    /// </remarks>
+    public static FuseMount Mount(string mountPoint, string[] arguments, ILogger? logger = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(mountPoint);
         ArgumentNullException.ThrowIfNull(arguments);
@@ -55,6 +64,11 @@ public static class FuseMounter
         {
             throw new DirectoryNotFoundException($"Mount point '{mountPoint}' does not exist.");
         }
+
+        // Canonicalised here, once. The mount table records the absolute path, so teardown's
+        // "is it really gone?" check can only match against one; and libfuse resolves the path
+        // itself, so passing the relative form would mount one place and verify another.
+        mountPoint = Path.GetFullPath(mountPoint);
 
         var session = CreateSession(arguments);
 
@@ -70,7 +84,7 @@ public static class FuseMounter
             }
 
             var device = DuplicateDeviceDescriptor(session);
-            return new FuseMount(session, device, mountPoint, arguments);
+            return new FuseMount(session, device, mountPoint, arguments, logger);
         }
         catch
         {

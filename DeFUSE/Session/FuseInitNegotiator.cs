@@ -35,6 +35,11 @@ internal static class FuseInitNegotiator
     /// </summary>
     /// <param name="request">The kernel's offer.</param>
     /// <param name="options">What this session wants.</param>
+    /// <param name="maxWrite">
+    /// The write size to advertise. Taken separately from <paramref name="options"/> because it is
+    /// the resolved value — already lowered to this kernel's ceiling, and already the size the
+    /// request buffers were allocated at.
+    /// </param>
     /// <param name="reply">The reply to send, valid unless the outcome is <see cref="InitOutcome.Unsupported"/>.</param>
     /// <param name="replySize">
     /// How many bytes of <paramref name="reply"/> to send. Older kernels know a shorter struct and
@@ -44,6 +49,7 @@ internal static class FuseInitNegotiator
     public static InitOutcome Negotiate(
         in FuseInitIn request,
         FuseSessionOptions options,
+        uint maxWrite,
         out FuseInitOut reply,
         out int replySize,
         out FuseConnectionInfo? connection)
@@ -93,10 +99,8 @@ internal static class FuseInitNegotiator
             enabled |= FuseInitFlags.InitExt;
         }
 
-        var maxWrite = ClampMaxWrite(options.MaxWrite, enabled);
-
         connection = new FuseConnectionInfo(FuseProtocol.KernelVersion, minor, kernelCapabilities,
-            enabled, maxWrite)
+            enabled, ClampMaxWrite(maxWrite, enabled))
         {
             MaxReadAhead = Math.Min(options.MaxReadAhead, request.MaxReadAhead),
             MaxBackground = options.MaxBackground,

@@ -94,6 +94,14 @@ public struct FuseDirentHeader
     public uint Type;
 }
 
+/// <summary>Kernel <c>struct fuse_copy_file_range_out</c>, the reply to COPY_FILE_RANGE_64.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FuseCopyFileRangeOut
+{
+    /// <summary>Bytes copied. 64-bit, unlike <c>fuse_write_out.size</c>.</summary>
+    public ulong BytesCopied;
+}
+
 /// <summary>Kernel <c>struct fuse_write_out</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct FuseWriteOut

@@ -48,6 +48,11 @@ internal static partial class LibC
     public const int EFD_CLOEXEC = 0x80000;
     public const int EFD_NONBLOCK = 0x800;
 
+    /// <summary>
+    /// <c>umount2(2)</c> flag: detach the mount now and clean it up once nothing is using it.
+    /// </summary>
+    public const int MNT_DETACH = 2;
+
     [LibraryImport(Library, EntryPoint = "read", SetLastError = true)]
     public static unsafe partial nint Read(int fd, void* buffer, nuint count);
 
@@ -81,4 +86,20 @@ internal static partial class LibC
 
     [LibraryImport(Library, EntryPoint = "eventfd", SetLastError = true)]
     public static partial int EventFd(uint initval, int flags);
+
+    /// <summary>
+    /// The effective user id of this process, which is the identity a FUSE mount belongs to.
+    /// </summary>
+    /// <remarks>
+    /// Declared without <c>SetLastError</c> deliberately: POSIX specifies that <c>geteuid</c>
+    /// always succeeds, so there is no error to read and paying for a <c>errno</c> capture on
+    /// every call would be noise.
+    /// </remarks>
+    [LibraryImport(Library, EntryPoint = "geteuid")]
+    public static partial uint GetEUid();
+
+    /// <summary>Unmounts <paramref name="target"/>. Used only as a fallback during teardown.</summary>
+    [LibraryImport(Library, EntryPoint = "umount2", StringMarshalling = StringMarshalling.Utf8,
+        SetLastError = true)]
+    public static partial int Umount2(string target, int flags);
 }

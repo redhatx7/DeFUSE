@@ -1,4 +1,5 @@
 using DeFUSE.Abi;
+using DeFUSE.FileSystem;
 using DeFUSE.Session;
 
 namespace DeFUSE.Tests;
@@ -22,10 +23,23 @@ public class InitNegotiatorTests
         Flags2 = flags.High(),
     };
 
+    /// <summary>
+    /// Negotiates with the write size taken straight from the options.
+    /// </summary>
+    /// <remarks>
+    /// A live session passes the <i>resolved</i> size, which may have been lowered to the running
+    /// kernel's ceiling. These tests are about the negotiation itself, so they hand over what was
+    /// asked for and leave that clamping to <c>SessionSettings</c>.
+    /// </remarks>
+    private static InitOutcome Negotiate(in FuseInitIn request, FuseSessionOptions options,
+        out FuseInitOut reply, out int replySize, out FuseConnectionInfo? connection) =>
+        FuseInitNegotiator.Negotiate(request, options, options.MaxWrite, out reply, out replySize,
+            out connection);
+
     [Fact]
     public void RejectsAnOlderProtocolMajor()
     {
-        var outcome = FuseInitNegotiator.Negotiate(KernelOffer(major: 6), new FuseSessionOptions(),
+        var outcome = Negotiate(KernelOffer(major: 6), new FuseSessionOptions(),
             out _, out _, out var connection);
 
         Assert.Equal(InitOutcome.Unsupported, outcome);
@@ -39,7 +53,7 @@ public class InitNegotiatorTests
     [Fact]
     public void AnswersANewerKernelWithAVersionOnlyReply()
     {
-        var outcome = FuseInitNegotiator.Negotiate(KernelOffer(major: 8), new FuseSessionOptions(),
+        var outcome = Negotiate(KernelOffer(major: 8), new FuseSessionOptions(),
             out var reply, out var replySize, out _);
 
         Assert.Equal(InitOutcome.VersionDowngrade, outcome);
@@ -51,7 +65,7 @@ public class InitNegotiatorTests
     [Fact]
     public void RejectsAProtocolMinorBelowTheSupportedFloor()
     {
-        var outcome = FuseInitNegotiator.Negotiate(
+        var outcome = Negotiate(
             KernelOffer(minor: FuseProtocol.MinimumKernelMinorVersion - 1),
             new FuseSessionOptions(), out _, out _, out _);
 
@@ -61,7 +75,7 @@ public class InitNegotiatorTests
     [Fact]
     public void NegotiatesDownToTheKernelsMinorVersion()
     {
-        var outcome = FuseInitNegotiator.Negotiate(KernelOffer(minor: 31), new FuseSessionOptions(),
+        var outcome = Negotiate(KernelOffer(minor: 31), new FuseSessionOptions(),
             out _, out _, out var connection);
 
         Assert.Equal(InitOutcome.Established, outcome);
@@ -71,7 +85,7 @@ public class InitNegotiatorTests
     [Fact]
     public void NeverNegotiatesAboveItsOwnMinorVersion()
     {
-        var outcome = FuseInitNegotiator.Negotiate(KernelOffer(minor: 99), new FuseSessionOptions(),
+        var outcome = Negotiate(KernelOffer(minor: 99), new FuseSessionOptions(),
             out _, out _, out var connection);
 
         Assert.Equal(InitOutcome.Established, outcome);
@@ -85,19 +99,25 @@ public class InitNegotiatorTests
         var options = new FuseSessionOptions
         {
             Capabilities = FuseInitFlags.AsyncRead | FuseInitFlags.MaxPages |
-                           FuseInitFlags.DoReadDirPlus,
+                           FuseInitFlags.AsyncDio,
         };
 
-        // The kernel offers AsyncRead and ParallelDirOps, but not MaxPages or DoReadDirPlus.
+        // The kernel offers AsyncRead and ParallelDirOps, but not MaxPages or AsyncDio.
         var offer = KernelOffer(flags: FuseInitFlags.AsyncRead | FuseInitFlags.ParallelDirOps);
 
-        FuseInitNegotiator.Negotiate(offer, options, out _, out _, out var connection);
+        Negotiate(offer, options, out _, out _, out var connection);
 
         Assert.True(connection!.IsEnabled(FuseInitFlags.AsyncRead));
-        Assert.False(connection.IsEnabled(FuseInitFlags.MaxPages));      // we wanted it, kernel did not offer
-        Assert.False(connection.IsEnabled(FuseInitFlags.DoReadDirPlus)); // likewise
+        Assert.False(connection.IsEnabled(FuseInitFlags.MaxPages));   // we wanted it, kernel did not offer
+        Assert.False(connection.IsEnabled(FuseInitFlags.AsyncDio));   // likewise
         Assert.False(connection.IsEnabled(FuseInitFlags.ParallelDirOps)); // kernel offered, we did not ask
     }
+
+    /// <summary>
+    /// Any capability above bit 31, which is what makes these two tests about the flag-word split
+    /// rather than about the capability itself.
+    /// </summary>
+    private const FuseInitFlags HighCapability = FuseInitFlags.HasExpireOnly;
 
     /// <summary>
     /// <c>flags2</c> is only meaningful once the kernel announces the extended INIT; before that it
@@ -106,15 +126,15 @@ public class InitNegotiatorTests
     [Fact]
     public void IgnoresTheHighFlagWordWhenTheKernelDidNotAnnounceInitExt()
     {
-        var options = new FuseSessionOptions { Capabilities = FuseInitFlags.SecurityCtx };
+        var options = new FuseSessionOptions { Capabilities = HighCapability };
 
         var offer = KernelOffer();
-        offer.Flags = 0;                                    // no InitExt
-        offer.Flags2 = (uint)(FuseInitFlags.SecurityCtx.High()); // garbage as far as we are concerned
+        offer.Flags = 0;                                // no InitExt
+        offer.Flags2 = HighCapability.High();           // garbage as far as we are concerned
 
-        FuseInitNegotiator.Negotiate(offer, options, out _, out _, out var connection);
+        Negotiate(offer, options, out _, out _, out var connection);
 
-        Assert.False(connection!.IsEnabled(FuseInitFlags.SecurityCtx));
+        Assert.False(connection!.IsEnabled(HighCapability));
     }
 
     [Fact]
@@ -122,14 +142,14 @@ public class InitNegotiatorTests
     {
         var options = new FuseSessionOptions
         {
-            Capabilities = FuseInitFlags.InitExt | FuseInitFlags.SecurityCtx,
+            Capabilities = FuseInitFlags.InitExt | HighCapability,
         };
 
-        var offer = KernelOffer(flags: FuseInitFlags.InitExt | FuseInitFlags.SecurityCtx);
+        var offer = KernelOffer(flags: FuseInitFlags.InitExt | HighCapability);
 
-        FuseInitNegotiator.Negotiate(offer, options, out _, out _, out var connection);
+        Negotiate(offer, options, out _, out _, out var connection);
 
-        Assert.True(connection!.IsEnabled(FuseInitFlags.SecurityCtx));
+        Assert.True(connection!.IsEnabled(HighCapability));
         Assert.True(connection.IsEnabled(FuseInitFlags.InitExt));
 
         var reply = FuseInitNegotiator.BuildReply(connection);
@@ -146,7 +166,7 @@ public class InitNegotiatorTests
         var options = new FuseSessionOptions { MaxWrite = 1024 * 1024 };
         var offer = KernelOffer(flags: FuseInitFlags.AsyncRead); // no MaxPages
 
-        FuseInitNegotiator.Negotiate(offer, options, out _, out _, out var connection);
+        Negotiate(offer, options, out _, out _, out var connection);
 
         var expected = (uint)(FuseSessionOptions.DefaultPagesPerRequest * Environment.SystemPageSize);
         Assert.Equal(expected, connection!.MaxWrite);
@@ -158,7 +178,7 @@ public class InitNegotiatorTests
         var options = new FuseSessionOptions { MaxWrite = 1024 * 1024 };
         var offer = KernelOffer(flags: FuseInitFlags.MaxPages);
 
-        FuseInitNegotiator.Negotiate(offer, options, out _, out _, out var connection);
+        Negotiate(offer, options, out _, out _, out var connection);
 
         Assert.Equal(1024u * 1024u, connection!.MaxWrite);
 
@@ -171,7 +191,7 @@ public class InitNegotiatorTests
     {
         var offer = KernelOffer(flags: FuseInitFlags.AsyncRead);
 
-        FuseInitNegotiator.Negotiate(offer, new FuseSessionOptions(), out _, out _, out var connection);
+        Negotiate(offer, new FuseSessionOptions(), out _, out _, out var connection);
 
         Assert.Equal((ushort)0, FuseInitNegotiator.BuildReply(connection!).MaxPages);
     }
@@ -183,7 +203,7 @@ public class InitNegotiatorTests
         var options = new FuseSessionOptions { MaxReadAhead = 512 * 1024 };
         var offer = KernelOffer(maxReadAhead: 64 * 1024);
 
-        FuseInitNegotiator.Negotiate(offer, options, out _, out _, out var connection);
+        Negotiate(offer, options, out _, out _, out var connection);
 
         Assert.Equal(64u * 1024u, connection!.MaxReadAhead);
     }
@@ -193,13 +213,13 @@ public class InitNegotiatorTests
     /// they expect.
     /// </summary>
     [Theory]
-    [InlineData(11u, 24)] // < 7.23 -> FUSE_COMPAT_22_INIT_OUT_SIZE
+    [InlineData(12u, 24)] // the oldest minor negotiated at all; < 7.23 -> FUSE_COMPAT_22_INIT_OUT_SIZE
     [InlineData(22u, 24)]
     [InlineData(23u, 64)] // >= 7.23 -> the full struct
     [InlineData(45u, 64)]
     public void UsesTheReplySizeTheKernelUnderstands(uint kernelMinor, int expectedSize)
     {
-        FuseInitNegotiator.Negotiate(KernelOffer(minor: kernelMinor), new FuseSessionOptions(),
+        Negotiate(KernelOffer(minor: kernelMinor), new FuseSessionOptions(),
             out _, out var replySize, out _);
 
         Assert.Equal(expectedSize, replySize);
@@ -215,7 +235,7 @@ public class InitNegotiatorTests
             TimeGranularity = 1000,
         };
 
-        FuseInitNegotiator.Negotiate(KernelOffer(flags: FuseInitFlags.MaxPages), options,
+        Negotiate(KernelOffer(flags: FuseInitFlags.MaxPages), options,
             out _, out _, out var connection);
 
         var reply = FuseInitNegotiator.BuildReply(connection!);

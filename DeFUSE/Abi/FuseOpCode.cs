@@ -56,6 +56,12 @@ public enum FuseOpCode : uint
     TmpFile = 51,
     StatX = 52,
 
+    /// <summary>
+    /// COPY_FILE_RANGE with a 64-bit result, replacing the 32-bit count of
+    /// <see cref="CopyFileRange"/>. Since 7.45.
+    /// </summary>
+    CopyFileRange64 = 53,
+
     /* CUSE specific operations */
     CuseInit = 4096,
 
@@ -68,6 +74,12 @@ public enum FuseOpCode : uint
 /// Kernel <c>enum fuse_notify_code</c>. Used in the <c>error</c> field of an unsolicited
 /// notification sent from the filesystem to the kernel.
 /// </summary>
+/// <remarks>
+/// The kernel declares no upper bound here, so none is modelled. An invented sentinel is worse than
+/// no sentinel: this enum used to end <c>CodeMax = 8</c>, which silently became a lie the moment
+/// 7.44 assigned 8 to <see cref="IncEpoch"/> — a caller treating it as a bound would have generated
+/// a real notification code on the wire.
+/// </remarks>
 public enum FuseNotifyCode
 {
     Poll = 1,
@@ -77,5 +89,10 @@ public enum FuseNotifyCode
     Retrieve = 5,
     Delete = 6,
     Resend = 7,
-    CodeMax = 8,
+
+    /// <summary>Invalidates every cached entry at once, by bumping a generation counter. Since 7.44.</summary>
+    IncEpoch = 8,
+
+    /// <summary>Asks the kernel to drop cached entries for a set of inodes. Since 7.45.</summary>
+    Prune = 9,
 }

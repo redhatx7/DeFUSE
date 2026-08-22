@@ -7,7 +7,7 @@ public class MountOptionsTests
     [Fact]
     public void RendersParameterlessOptionsAsBareNames()
     {
-        var arguments = MountOptions.Create().AllowAllUsers().Build().ToArgumentArray();
+        var arguments = FuseMountOptions.Create().AllowAllUsers().Build().ToArgumentArray();
 
         Assert.Equal(["-o", "allow_other"], arguments);
     }
@@ -15,7 +15,7 @@ public class MountOptionsTests
     [Fact]
     public void RendersValuedOptionsAsKeyEqualsValue()
     {
-        var arguments = MountOptions.Create().WithFsName("hellofs").Build().ToArgumentArray();
+        var arguments = FuseMountOptions.Create().WithFsName("hellofs").Build().ToArgumentArray();
 
         Assert.Equal(["-o", "fsname=hellofs"], arguments);
     }
@@ -23,7 +23,7 @@ public class MountOptionsTests
     [Fact]
     public void PairsEveryOptionWithItsOwnDashO()
     {
-        var arguments = MountOptions.Create()
+        var arguments = FuseMountOptions.Create()
             .WithFsName("demo")
             .AsReadOnly()
             .Build()
@@ -42,7 +42,7 @@ public class MountOptionsTests
     [Fact]
     public void DoesNotIncludeAProgramName()
     {
-        var arguments = MountOptions.Create().AsReadOnly().Build().ToArgumentArray();
+        var arguments = FuseMountOptions.Create().AsReadOnly().Build().ToArgumentArray();
 
         Assert.Equal("-o", arguments[0]);
     }
@@ -50,26 +50,26 @@ public class MountOptionsTests
     [Fact]
     public void RejectsAValuedOptionPassedToTheParameterlessOverload()
     {
-        var builder = MountOptions.Create();
+        var builder = FuseMountOptions.Create();
 
-        Assert.Throws<ArgumentException>(() => builder.Add(MountOption.FsName));
-        Assert.Throws<ArgumentException>(() => builder.Add(MountOption.SubType));
+        Assert.Throws<ArgumentException>(() => builder.Add(FuseMountOption.FsName));
+        Assert.Throws<ArgumentException>(() => builder.Add(FuseMountOption.SubType));
     }
 
     [Fact]
     public void DefaultOptionsRenderToAnEmptyArgumentTail() =>
-        Assert.Empty(MountOptions.Default.ToArgumentArray());
+        Assert.Empty(FuseMountOptions.Default.ToArgumentArray());
 
     [Fact]
     public void ReportsWhichOptionsWereSet()
     {
-        var options = MountOptions.Create().WithSubType("defuse").AsReadOnly().Build();
+        var options = FuseMountOptions.Create().WithSubType("defuse").AsReadOnly().Build();
 
-        Assert.True(options.Has(MountOption.SubType));
-        Assert.True(options.Has(MountOption.Ro));
-        Assert.False(options.Has(MountOption.AllowOther));
-        Assert.Equal("defuse", options.GetValue(MountOption.SubType));
-        Assert.Null(options.GetValue(MountOption.AllowOther));
+        Assert.True(options.Has(FuseMountOption.SubType));
+        Assert.True(options.Has(FuseMountOption.Ro));
+        Assert.False(options.Has(FuseMountOption.AllowOther));
+        Assert.Equal("defuse", options.GetValue(FuseMountOption.SubType));
+        Assert.Null(options.GetValue(FuseMountOption.AllowOther));
     }
 
     /// <summary>
@@ -84,9 +84,9 @@ public class MountOptionsTests
     [Fact]
     public void EveryMountOptionMapsToAKernelName()
     {
-        foreach (var option in Enum.GetValues<MountOption>())
+        foreach (var option in Enum.GetValues<FuseMountOption>())
         {
-            var name = MountOptions.ToOptionName(option);
+            var name = FuseMountOptions.ToOptionName(option);
 
             Assert.False(string.IsNullOrWhiteSpace(name));
             Assert.Matches("^[a-z_]+$", name);
@@ -96,7 +96,7 @@ public class MountOptionsTests
     [Fact]
     public void MountOptionNamesAreUnique()
     {
-        var names = Enum.GetValues<MountOption>().Select(MountOptions.ToOptionName).ToArray();
+        var names = Enum.GetValues<FuseMountOption>().Select(FuseMountOptions.ToOptionName).ToArray();
 
         Assert.Equal(names.Length, names.Distinct().Count());
     }

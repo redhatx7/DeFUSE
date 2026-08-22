@@ -10,11 +10,11 @@ namespace DeFUSE.Mount;
 /// <see cref="DeFUSE.Session.FuseSessionOptions"/> or flags on individual replies.
 /// <para>
 /// Adding an option means touching three places: this enum, the parameterless set in
-/// <see cref="MountOptionsBuilder"/> if it takes no value, and the name mapping in
-/// <see cref="MountOptions"/>.
+/// <see cref="FuseMountOptionsBuilder"/> if it takes no value, and the name mapping in
+/// <see cref="FuseMountOptions"/>.
 /// </para>
 /// </remarks>
-public enum MountOption
+public enum FuseMountOption
 {
     /* Options that take a value */
 
@@ -30,9 +30,19 @@ public enum MountOption
     /// Allows all users to access the filesystem. By default access is restricted to the user who
     /// mounted it.
     /// </summary>
+    /// <remarks>Selects <see cref="FuseSessionAcl.All"/>, so no caller is filtered out.</remarks>
     AllowOther,
 
     /// <summary>Allows root to access the filesystem, in addition to the user who mounted it.</summary>
+    /// <remarks>
+    /// Not a kernel option. libfuse consumes it and substitutes <c>allow_other</c>, which opens the
+    /// mount to <i>everyone</i> as far as the kernel is concerned, on the understanding that the
+    /// filesystem process will refuse the callers it does not want
+    /// (<c>lib/fuse_lowlevel.c:3171-3181</c>). DeFUSE does not run libfuse's request loop, so it
+    /// applies that restriction itself: this option selects <see cref="FuseSessionAcl.RootAndOwner"/>,
+    /// and every request from another uid is answered <c>EACCES</c> before it reaches the
+    /// filesystem.
+    /// </remarks>
     AllowRoot,
 
     /// <summary>

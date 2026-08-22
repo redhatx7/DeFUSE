@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DeFUSE.Abi;
 using DeFUSE.FileSystem;
+using DeFUSE.Mount;
 using DeFUSE.Session;
 using Microsoft.Extensions.Logging;
 
@@ -18,17 +19,30 @@ namespace DeFUSE.Tests;
 /// </remarks>
 internal sealed class DispatcherHarness : IDisposable
 {
+    /// <summary>
+    /// The uid every request carries unless a test says otherwise, and the uid the session is
+    /// owned by.
+    /// </summary>
+    /// <remarks>
+    /// Pinned rather than taken from <c>geteuid()</c>. The ACL check compares the two, so deriving
+    /// the owner from the machine would make every request-level test in this suite pass or fail
+    /// depending on who ran it.
+    /// </remarks>
+    public const uint DefaultUid = 1000;
+
     private readonly PipeChannel _pipe = new();
     private readonly RequestScopePool _pool;
     private readonly FuseDispatcher _dispatcher;
     private ulong _nextUnique = 1;
 
     public DispatcherHarness(IFuseFileSystem fileSystem, FuseSessionOptions? options = null,
-        bool performHandshake = true, ILogger? logger = null)
+        bool performHandshake = true, ILogger? logger = null,
+        FuseSessionAcl acl = FuseSessionAcl.Owner, uint ownerUid = DefaultUid)
     {
         Options = options ?? new FuseSessionOptions();
-        _pool = new RequestScopePool(Options.RequestBufferSize, Options.MaxPooledRequests);
-        _dispatcher = new FuseDispatcher(fileSystem, Options, _pool, logger);
+        Settings = new SessionSettings(Options.MaxWrite, acl, ownerUid);
+        _pool = new RequestScopePool(Settings.RequestBufferSize, Options.MaxPooledRequests);
+        _dispatcher = new FuseDispatcher(fileSystem, Options, Settings, _pool, logger);
 
         if (performHandshake)
         {
@@ -38,6 +52,12 @@ internal sealed class DispatcherHarness : IDisposable
 
     /// <summary>The pool backing this harness, for tests that assert on buffer recycling.</summary>
     public RequestScopePool Pool => _pool;
+
+    /// <summary>What the dispatcher under test was given.</summary>
+    public SessionSettings Settings { get; }
+
+    /// <summary>Completes with the negotiated connection, or faults if the handshake failed.</summary>
+    public Task<FuseConnectionInfo> Initialized => _dispatcher.Initialized;
 
     /// <summary>Blocks until asynchronous handlers have finished.</summary>
     public bool WaitForPendingHandlers(TimeSpan timeout) =>
@@ -66,8 +86,12 @@ internal sealed class DispatcherHarness : IDisposable
     }
 
     /// <summary>Sends one request and returns whatever bytes came back, if any.</summary>
+    /// <param name="uid">
+    /// The calling uid the kernel would put in the header. Defaults to
+    /// <see cref="DefaultUid"/>, which is the session owner, so the ACL lets it through.
+    /// </param>
     public byte[] Send(FuseOpCode opCode, ulong nodeId, ReadOnlySpan<byte> payload,
-        ushort totalExtLen = 0)
+        ushort totalExtLen = 0, uint uid = DefaultUid)
     {
         var scope = _pool.Rent();
         var headerSize = Unsafe.SizeOf<FuseInHeader>();
@@ -79,7 +103,7 @@ internal sealed class DispatcherHarness : IDisposable
             OpCode = (uint)opCode,
             Unique = _nextUnique++,
             NodeId = nodeId,
-            Uid = 1000,
+            Uid = uid,
             Gid = 1000,
             Pid = 4242,
             TotalExtLen = totalExtLen,
@@ -94,8 +118,9 @@ internal sealed class DispatcherHarness : IDisposable
     }
 
     /// <summary>Sends a request whose payload is a request struct.</summary>
-    public byte[] Send<T>(FuseOpCode opCode, ulong nodeId, in T payload) where T : unmanaged =>
-        Send(opCode, nodeId, Serialize(payload));
+    public byte[] Send<T>(FuseOpCode opCode, ulong nodeId, in T payload,
+        uint uid = DefaultUid) where T : unmanaged =>
+        Send(opCode, nodeId, Serialize(payload), totalExtLen: 0, uid);
 
     /// <summary>The unique the next <see cref="Send"/> will use.</summary>
     public ulong NextUnique => _nextUnique;
@@ -154,8 +179,15 @@ internal sealed class DispatcherHarness : IDisposable
     /// </summary>
     public void DisposeDispatcher() => _dispatcher.Dispose();
 
+    /// <summary>Runs the filesystem's teardown callback, as <c>FuseSession.Dispose</c> does.</summary>
+    public void RunFileSystemDestroy() =>
+        _dispatcher.RunFileSystemDestroy(TimeSpan.FromSeconds(5));
+
     public void Dispose()
     {
+        // Mirrors the session's teardown order, so a dispatcher-level test observes Destroy at the
+        // same point a real mount would.
+        RunFileSystemDestroy();
         _dispatcher.Dispose();
         _pipe.Dispose();
     }

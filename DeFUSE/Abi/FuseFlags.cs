@@ -70,6 +70,20 @@ public enum FuseGetAttrFlags : uint
     Fh = 1 << 0,
 }
 
+/// <summary>Bits in <c>fuse_notify_inval_entry_out.flags</c>.</summary>
+[Flags]
+public enum FuseNotifyInvalEntryFlags : uint
+{
+    None = 0,
+
+    /// <summary>
+    /// Expire the entry rather than invalidating it: the kernel drops it from the cache but keeps
+    /// the inode, so a subsequent lookup revalidates instead of the entry disappearing outright.
+    /// Only honoured when <see cref="FuseInitFlags.HasExpireOnly"/> was negotiated.
+    /// </summary>
+    ExpireOnly = 1 << 0,
+}
+
 /// <summary>Bits in <c>fuse_attr.flags</c>.</summary>
 [Flags]
 public enum FuseAttrFlags : uint

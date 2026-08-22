@@ -21,7 +21,14 @@ internal sealed class RequestScope
     private int _replied;
     private byte[]? _scratch;
 
-    internal RequestScope(int bufferSize) => Buffer = new byte[bufferSize];
+    /// <remarks>
+    /// Uninitialised on purpose. The buffer is past the Large Object Heap threshold for any
+    /// realistic <c>max_write</c>, and the first thing done with it is a <c>read(2)</c> that
+    /// overwrites the part that gets used — so zeroing it is a large memset whose result is
+    /// discarded. Nothing reads beyond the length that read returns.
+    /// </remarks>
+    internal RequestScope(int bufferSize) =>
+        Buffer = GC.AllocateUninitializedArray<byte>(bufferSize);
 
     /// <summary>The request as read from the device: header followed by the operation payload.</summary>
     public byte[] Buffer { get; }
@@ -193,6 +200,28 @@ internal sealed class RequestScopePool
     }
 
     public int BufferSize => _bufferSize;
+
+    /// <summary>Scopes currently held for reuse.</summary>
+    public int Retained => Volatile.Read(ref _retained);
+
+    /// <summary>
+    /// Drops every retained scope, releasing its buffer to the GC.
+    /// </summary>
+    /// <remarks>
+    /// Called when a session is disposed. Without it, a process that mounts and unmounts
+    /// repeatedly leaves a pool's worth of Large Object Heap behind each time, reachable until the
+    /// pool itself is collected. Dequeuing one at a time rather than assigning zero keeps the
+    /// retained count honest if a scope is returned concurrently — which teardown makes impossible,
+    /// but the accounting should not depend on that.
+    /// </remarks>
+    public void Clear()
+    {
+        while (_available.TryDequeue(out var scope))
+        {
+            Interlocked.Decrement(ref _retained);
+            scope.ReleaseScratch();
+        }
+    }
 
     public RequestScope Rent()
     {

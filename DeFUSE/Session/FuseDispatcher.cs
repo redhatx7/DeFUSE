@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DeFUSE.Abi;
 using DeFUSE.FileSystem;
+using DeFUSE.Mount;
 using Microsoft.Extensions.Logging;
 
 namespace DeFUSE.Session;
@@ -20,10 +21,21 @@ internal sealed class FuseDispatcher : IDisposable
 {
     private readonly IFuseFileSystem _fileSystem;
     private readonly FuseSessionOptions _options;
+    private readonly SessionSettings _settings;
     private readonly RequestScopePool _pool;
     private readonly ILogger? _logger;
 
     private volatile bool _initialized;
+
+    /// <summary>Completed with the negotiated connection once INIT has been answered.</summary>
+    /// <remarks>
+    /// The handshake is the one exchange whose outcome the <i>caller</i> needs, not the kernel:
+    /// a filesystem whose <see cref="IFuseFileSystem.Init"/> fails must fail the mount rather than
+    /// leave a session that answers EIO to everything. Continuations run asynchronously so an
+    /// awaiting caller never resumes on the thread that is still pumping the handshake.
+    /// </remarks>
+    private readonly TaskCompletionSource<FuseConnectionInfo> _handshake =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Handlers that returned an incomplete <see cref="ValueTask"/> and have not finished.</summary>
     /// <remarks>
@@ -51,10 +63,11 @@ internal sealed class FuseDispatcher : IDisposable
     private bool _drainedDisposed;
 
     public FuseDispatcher(IFuseFileSystem fileSystem, FuseSessionOptions options,
-        RequestScopePool pool, ILogger? logger)
+        SessionSettings settings, RequestScopePool pool, ILogger? logger)
     {
         _fileSystem = fileSystem;
         _options = options;
+        _settings = settings;
         _pool = pool;
         _logger = logger;
     }
@@ -62,8 +75,37 @@ internal sealed class FuseDispatcher : IDisposable
     /// <summary>The negotiated connection, available once INIT has completed.</summary>
     public FuseConnectionInfo? Connection { get; private set; }
 
+    /// <summary>Completes with the negotiated connection, or faults if the handshake fails.</summary>
+    public Task<FuseConnectionInfo> Initialized => _handshake.Task;
+
+    /// <summary>
+    /// True until an INIT has been decided one way or the other, so the handshake reader knows
+    /// whether to keep pumping.
+    /// </summary>
+    /// <remarks>
+    /// Cleared before <see cref="IFuseFileSystem.Init"/> is awaited, not after. An asynchronous
+    /// <c>Init</c> hands its continuation to the thread pool, and the handshake reader must stop
+    /// at that point rather than loop round and consume the requests that follow — those belong to
+    /// the serving loop. <see cref="Initialized"/>, not this flag, is what says the handshake
+    /// finished.
+    /// </remarks>
+    public volatile bool HandshakePending = true;
+
     /// <summary>Set when the kernel sends DESTROY; the read loop stops afterwards.</summary>
     public volatile bool Destroyed;
+
+    /// <summary>Latch making <see cref="RunFileSystemDestroy"/> a once-only call.</summary>
+    private int _destroyed;
+
+    /// <summary>
+    /// Fails the handshake from outside, for a session that gave up waiting for INIT.
+    /// </summary>
+    /// <returns>False if the handshake had already been decided.</returns>
+    public bool TryFaultHandshake(Exception exception)
+    {
+        HandshakePending = false;
+        return _handshake.TrySetException(exception);
+    }
 
     /// <summary>
     /// Dispatches the request currently held in <paramref name="scope"/>.
@@ -73,10 +115,17 @@ internal sealed class FuseDispatcher : IDisposable
     {
         var opCode = (FuseOpCode)header.OpCode;
 
-        // FORGET and BATCH_FORGET are the only operations the protocol forbids answering. Telling
-        // the scope up front means every reply path below becomes a no-op for them, rather than
-        // each one having to remember.
-        var needsReply = opCode is not (FuseOpCode.Forget or FuseOpCode.BatchForget);
+        // The three operations the protocol forbids answering. Telling the scope up front means
+        // every reply path below becomes a no-op for them, rather than each one having to remember.
+        //
+        // FORGET and BATCH_FORGET must not be answered because the kernel has already retired that
+        // `unique`, so a reply could be matched against an unrelated request. NOTIFY_REPLY is worse
+        // and for the opposite reason: its `unique` was never the kernel's to issue. It is the
+        // notify-unique *this side* chose when it sent the RETRIEVE being answered, drawn from a
+        // private counter with no relation to the kernel's request numbering — so replying pushes a
+        // foreign number into the kernel's completion lookup.
+        var needsReply = opCode is not (
+            FuseOpCode.Forget or FuseOpCode.BatchForget or FuseOpCode.NotifyReply);
         scope.Initialize(channel, header.Unique, needsReply);
 
         try
@@ -95,6 +144,16 @@ internal sealed class FuseDispatcher : IDisposable
                 return;
             }
 
+            if (IsRefusedByAcl(opCode, header.Uid))
+            {
+                _logger?.LogDebug(
+                    "Refusing {OpCode} from uid {Uid}: this mount serves {Acl}.",
+                    opCode, header.Uid, _settings.Acl);
+                scope.ReplyError(Errno.EACCES);
+                Finish(scope);
+                return;
+            }
+
             Route(scope, opCode, context, payload);
         }
         catch (Exception ex)
@@ -102,6 +161,48 @@ internal sealed class FuseDispatcher : IDisposable
             Fail(scope, opCode, ex);
             Finish(scope);
         }
+    }
+
+    /// <summary>
+    /// Whether the session's ACL forbids <paramref name="opCode"/> from <paramref name="uid"/>.
+    /// </summary>
+    /// <remarks>
+    /// This is the enforcement half of <c>allow_root</c>. The kernel only knows "owner" and
+    /// "everyone", so <see cref="FuseSessionAcl.RootAndOwner"/> is a mount the kernel has been told is
+    /// open to everyone, narrowed back down here — the restriction libfuse would apply in the
+    /// request loop DeFUSE does not run (<c>lib/fuse_lowlevel.c:2819-2828</c>).
+    /// <para>
+    /// The exempt opcodes are the ones the kernel issues on its own behalf, without a caller behind
+    /// them, so their uid field carries nothing worth deciding on. Refusing them would break the
+    /// mount for the owner too, and FORGET worst of all: it takes no reply, so an EACCES for it is
+    /// not even delivered — the inode simply keeps its kernel reference count for the life of the
+    /// mount. Nothing here weakens the check, because none of these names an inode the caller has
+    /// not already been allowed to look up.
+    /// </para>
+    /// </remarks>
+    private bool IsRefusedByAcl(FuseOpCode opCode, uint uid)
+    {
+        var denied = _settings.Acl switch
+        {
+            FuseSessionAcl.Owner => uid != _settings.OwnerUid,
+            FuseSessionAcl.RootAndOwner => uid != _settings.OwnerUid && uid != 0,
+            _ => false,
+        };
+
+        return denied && opCode is not (
+            FuseOpCode.Init or
+            FuseOpCode.Destroy or
+            FuseOpCode.Read or
+            FuseOpCode.Write or
+            FuseOpCode.FSync or
+            FuseOpCode.Release or
+            FuseOpCode.ReadDir or
+            FuseOpCode.ReadDirPlus or
+            FuseOpCode.FSyncDir or
+            FuseOpCode.ReleaseDir or
+            FuseOpCode.NotifyReply or
+            FuseOpCode.Forget or
+            FuseOpCode.BatchForget);
     }
 
     private void Route(RequestScope scope, FuseOpCode opCode, FuseCallContext context,
@@ -116,8 +217,14 @@ internal sealed class FuseDispatcher : IDisposable
                 return;
 
             case FuseOpCode.Destroy:
+                // Acknowledged here, but the filesystem is not told here. DESTROY means "no further
+                // requests are coming", not "everything already in flight has finished" — earlier
+                // asynchronous handlers are still running on the pool at this point, and calling
+                // IFuseFileSystem.Destroy now would race them. It is called from teardown instead,
+                // once the drain has completed. Both peers separate the two the same way.
                 Destroyed = true;
-                Complete(HandleDestroy(scope), scope);
+                scope.ReplyEmpty();
+                Finish(scope);
                 return;
 
             case FuseOpCode.Forget:
@@ -138,6 +245,14 @@ internal sealed class FuseDispatcher : IDisposable
 
             case FuseOpCode.BatchForget:
                 HandleBatchForget(payload.Span);
+                Finish(scope);
+                return;
+
+            case FuseOpCode.NotifyReply:
+                // Routed explicitly, even though there is nothing to do with it yet: falling to the
+                // default arm would log it as an unhandled opcode, which it is not — it is an
+                // answer to a RETRIEVE this library does not yet send. The scope already knows not
+                // to reply.
                 Finish(scope);
                 return;
 
@@ -216,7 +331,7 @@ internal sealed class FuseDispatcher : IDisposable
 
                 // The entry buffer has to exist before the filesystem starts adding to it, and it
                 // is bounded by what the kernel said it can accept.
-                var size = Math.Min(input.Size, (uint)_options.RequestBufferSize);
+                var size = Math.Min(input.Size, (uint)_settings.RequestBufferSize);
                 scope.RentScratch((int)size);
 
                 var request = new ReadDirRequest(input.Fh, input.Offset, size);
@@ -324,10 +439,45 @@ internal sealed class FuseDispatcher : IDisposable
         }
     }
 
+    /// <summary>
+    /// Guarantees that the handshake task is settled however this method leaves.
+    /// </summary>
+    /// <remarks>
+    /// The inner method already answers the failures it expects. This exists for the ones it does
+    /// not: the reply write failing because the device went away while an asynchronous
+    /// <see cref="IFuseFileSystem.Init"/> was running, or a logger sink throwing from the line that
+    /// records the negotiated connection. Both happen <i>after</i> <see cref="HandshakePending"/>
+    /// has been cleared, so the handshake reader has already exited and nothing else is left to
+    /// notice — a caller awaiting <c>Ready</c> would wait forever for a mount that has already
+    /// failed. The exception continues to the ordinary failure path afterwards.
+    /// </remarks>
     private async ValueTask HandleInit(RequestScope scope, FuseInitIn request)
     {
-        var outcome = FuseInitNegotiator.Negotiate(request, _options, out var versionReply,
-            out var replySize, out var connection);
+        try
+        {
+            await NegotiateInit(scope, request).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            TryFaultHandshake(ex);
+            throw;
+        }
+    }
+
+    private async ValueTask NegotiateInit(RequestScope scope, FuseInitIn request)
+    {
+        if (_initialized)
+        {
+            // The kernel sends exactly one INIT per connection. A second would re-enter
+            // IFuseFileSystem.Init on a filesystem that is already serving, so it is refused
+            // rather than obeyed.
+            _logger?.LogError("Received a second INIT after the handshake completed.");
+            scope.ReplyError(Errno.EIO);
+            return;
+        }
+
+        var outcome = FuseInitNegotiator.Negotiate(request, _options, _settings.MaxWrite,
+            out var versionReply, out var replySize, out var connection);
 
         switch (outcome)
         {
@@ -336,9 +486,14 @@ internal sealed class FuseDispatcher : IDisposable
                     "Kernel FUSE protocol {Major}.{Minor} is not supported by this library.",
                     request.Major, request.Minor);
                 scope.ReplyError(Errno.EPROTO);
+                TryFaultHandshake(new FuseInitException(Errno.EPROTO,
+                    $"Kernel FUSE protocol {request.Major}.{request.Minor} is not supported by " +
+                    "this library."));
                 return;
 
             case InitOutcome.VersionDowngrade:
+                // The only outcome that leaves HandshakePending set: the kernel lowers itself to
+                // our major version and sends a fresh INIT, which the same reader must pick up.
                 _logger?.LogInformation(
                     "Kernel offered FUSE {Major}.{Minor}; advertising {OurMajor}.{OurMinor} and awaiting its retry.",
                     request.Major, request.Minor, FuseProtocol.KernelVersion,
@@ -348,7 +503,28 @@ internal sealed class FuseDispatcher : IDisposable
 
             case InitOutcome.Established:
             default:
-                await _fileSystem.Init(connection!).ConfigureAwait(false);
+                // Cleared before the await, so an asynchronous Init does not leave the handshake
+                // reader pumping requests that belong to the serving loop.
+                HandshakePending = false;
+
+                try
+                {
+                    await _fileSystem.Init(connection!).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    // Not routed through Fail: an EIO reply would leave the kernel believing the
+                    // handshake succeeded, and every request afterwards would meet the pre-INIT
+                    // guard instead of a failure the caller can see. _initialized stays false and
+                    // the exception reaches whoever called RunAsync.
+                    var errno = ex is FuseInitException init ? init.Errno : Errno.EPROTO;
+                    _logger?.LogError(ex,
+                        "The filesystem's Init failed; answering the handshake with errno {Errno}.",
+                        errno);
+                    scope.ReplyError(errno);
+                    TryFaultHandshake(ex);
+                    return;
+                }
 
                 var reply = FuseInitNegotiator.BuildReply(connection!);
                 Connection = connection;
@@ -362,14 +538,61 @@ internal sealed class FuseDispatcher : IDisposable
                     reply.Major, reply.Minor, reply.MaxWrite, connection!.EnabledCapabilities);
 
                 scope.ReplyTruncated(reply, replySize);
+                _handshake.TrySetResult(connection!);
                 return;
         }
     }
 
-    private async ValueTask HandleDestroy(RequestScope scope)
+    /// <summary>
+    /// Tells the filesystem it is being torn down, exactly once.
+    /// </summary>
+    /// <param name="timeout">How long to wait for an asynchronous <c>Destroy</c> to finish.</param>
+    /// <remarks>
+    /// Called from teardown rather than from the DESTROY message, so that no handler is still
+    /// running when the filesystem releases its state. That is the whole point of the split, and it
+    /// is what both peers do: fuser calls <c>Filesystem::destroy</c> only after joining every
+    /// session thread — its signature takes <c>&amp;mut self</c> where every other operation takes
+    /// <c>&amp;self</c>, so concurrent access is not expressible — and go-fuse documents
+    /// <c>OnUnmount</c> as running "after processing the last request".
+    /// <para>
+    /// Skipped when the handshake never completed. <see cref="IFuseFileSystem.Init"/> and
+    /// <see cref="IFuseFileSystem.Destroy"/> are a pair; calling the second on a filesystem that was
+    /// never given the first would be surprising.
+    /// </para>
+    /// </remarks>
+    public void RunFileSystemDestroy(TimeSpan timeout)
     {
-        await _fileSystem.Destroy().ConfigureAwait(false);
-        scope.ReplyEmpty();
+        if (Interlocked.Exchange(ref _destroyed, 1) != 0 || Connection is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var pending = _fileSystem.Destroy();
+
+            // Almost always synchronous — the base implementation returns default — in which case
+            // this neither blocks nor allocates a Task. A ValueTask may only be consumed once, so
+            // the two paths are kept apart rather than awaiting after AsTask().
+            if (pending.IsCompleted)
+            {
+                pending.GetAwaiter().GetResult();
+                return;
+            }
+
+            if (!pending.AsTask().Wait(timeout))
+            {
+                _logger?.LogWarning(
+                    "The filesystem's Destroy did not finish within {Seconds}s; teardown is " +
+                    "continuing without it.", timeout.TotalSeconds);
+            }
+        }
+        catch (Exception ex)
+        {
+            // Teardown must not fail: there is nothing left to abort, and the caller is already
+            // on their way out.
+            _logger?.LogError(ex, "The filesystem's Destroy threw.");
+        }
     }
 
     private void HandleBatchForget(ReadOnlySpan<byte> payload)
@@ -585,6 +808,11 @@ internal sealed class FuseDispatcher : IDisposable
             _drainedDisposed = true;
             _drained.Dispose();
         }
+
+        // A handshake that failed with nobody awaiting it — a session torn down without its
+        // start-up being observed — would otherwise reach the finalizer as an unobserved task
+        // exception. Reading the property marks it observed; the failure has already been logged.
+        _ = _handshake.Task.Exception;
     }
 
     private void Fail(RequestScope scope, Exception exception) =>

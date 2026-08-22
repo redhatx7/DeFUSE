@@ -3,3 +3,11 @@ obj/
 /packages/
 riderModule.iml
 /_ReSharper.Caches/
+
+# Local planning, peer-reference clones, and IDE state
+/docs/
+/external-resources/
+/.idea/
+
+# Mount point created by examples/HelloFs/hellofs.sh
+/examples/HelloFs/mnt/

@@ -25,12 +25,29 @@ public struct FuseNotifyInvalInodeOut
 }
 
 /// <summary>Kernel <c>struct fuse_notify_inval_entry_out</c>. Followed by the entry name.</summary>
+/// <remarks>
+/// <see cref="Flags"/> is a real field, carrying
+/// <see cref="FuseNotifyInvalEntryFlags.ExpireOnly"/>. go-fuse still models that word as padding,
+/// which is why it cannot express expiry at all — do not "simplify" it back.
+/// </remarks>
 [StructLayout(LayoutKind.Sequential)]
 public struct FuseNotifyInvalEntryOut
 {
     public ulong Parent;
     public uint NameLen;
     public uint Flags;
+}
+
+/// <summary>
+/// Kernel <c>struct fuse_notify_prune_out</c>. Followed by <see cref="Count"/> inode numbers, each
+/// eight bytes.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct FuseNotifyPruneOut
+{
+    public uint Count;
+    public uint Padding;
+    public ulong Spare;
 }
 
 /// <summary>Kernel <c>struct fuse_notify_delete_out</c>. Followed by the entry name.</summary>

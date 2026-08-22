@@ -83,6 +83,8 @@ public class AbiLayoutTests
         { typeof(FuseNotifyRetrieveOut), 32 },
         { typeof(FuseNotifyRetrieveIn), 40 },
         { typeof(FuseNotifyPollWakeupOut), 8 },
+        { typeof(FuseNotifyPruneOut), 16 },
+        { typeof(FuseCopyFileRangeOut), 8 },
         { typeof(FuseBackingMap), 16 },
         { typeof(FuseSyncFsIn), 8 },
         { typeof(FuseSecCtx), 8 },

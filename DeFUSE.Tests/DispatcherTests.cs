@@ -24,9 +24,12 @@ public class DispatcherTests
             return default;
         }
 
+        public int DestroyCount { get; private set; }
+
         public override ValueTask Destroy()
         {
             WasDestroyed = true;
+            DestroyCount++;
             return default;
         }
 
@@ -171,8 +174,79 @@ public class DispatcherTests
         var reply = harness.Send(FuseOpCode.Destroy, 0, ReadOnlySpan<byte>.Empty);
 
         Assert.Equal(0, ReplyBytes.Errno(reply));
-        Assert.True(fs.WasDestroyed);
         Assert.True(harness.Destroyed);
+    }
+
+    /// <summary>
+    /// The kernel's DESTROY is answered at once, but the filesystem is told later.
+    /// </summary>
+    /// <remarks>
+    /// DESTROY means "no further requests are coming", not "the ones already sent have finished" —
+    /// an asynchronous handler dispatched earlier is still running on the thread pool at that
+    /// moment. Telling the filesystem then would race it against its own in-flight reads, which is
+    /// why both peers separate the two: fuser calls destroy only after joining every session
+    /// thread, go-fuse documents OnUnmount as running "after processing the last request".
+    /// </remarks>
+    [Fact]
+    public void TheFilesystemIsToldOfTeardownOnlyAfterHandlersHaveDrained()
+    {
+        var fs = new RecordingFileSystem();
+        using var harness = new DispatcherHarness(fs);
+
+        harness.Send(FuseOpCode.Destroy, 0, ReadOnlySpan<byte>.Empty);
+
+        Assert.False(fs.WasDestroyed);
+
+        harness.RunFileSystemDestroy();
+
+        Assert.True(fs.WasDestroyed);
+    }
+
+    /// <summary>Teardown runs it once, however many times teardown itself is entered.</summary>
+    [Fact]
+    public void TheFilesystemIsToldOfTeardownExactlyOnce()
+    {
+        var fs = new RecordingFileSystem();
+        var harness = new DispatcherHarness(fs);
+
+        harness.Send(FuseOpCode.Destroy, 0, ReadOnlySpan<byte>.Empty);
+
+        harness.RunFileSystemDestroy();
+        harness.RunFileSystemDestroy();
+        harness.Dispose();
+
+        Assert.Equal(1, fs.DestroyCount);
+    }
+
+    /// <summary>
+    /// A session torn down before the handshake completed never ran <c>Init</c>, so it must not run
+    /// <c>Destroy</c> either — the two are a pair.
+    /// </summary>
+    [Fact]
+    public void AFilesystemThatWasNeverInitialisedIsNotDestroyed()
+    {
+        var fs = new RecordingFileSystem();
+        using var harness = new DispatcherHarness(fs, performHandshake: false);
+
+        harness.RunFileSystemDestroy();
+
+        Assert.False(fs.WasDestroyed);
+    }
+
+    /// <summary>
+    /// The kernel never sends DESTROY when a connection is aborted, but teardown still happens, and
+    /// a filesystem that is never told it was torn down cannot release anything.
+    /// </summary>
+    [Fact]
+    public void TheFilesystemIsToldEvenWhenDestroyNeverArrives()
+    {
+        var fs = new RecordingFileSystem();
+        using var harness = new DispatcherHarness(fs);
+
+        harness.RunFileSystemDestroy();
+
+        Assert.True(fs.WasDestroyed);
+        Assert.False(harness.Destroyed);
     }
 
     /* ---------- the operations that must never be answered ---------- */
@@ -191,6 +265,29 @@ public class DispatcherTests
 
         Assert.Empty(reply);
         Assert.Equal([(9ul, 3ul)], fs.Forgotten);
+    }
+
+    /// <summary>
+    /// NOTIFY_REPLY must not be answered either, for the opposite reason to FORGET's.
+    /// </summary>
+    /// <remarks>
+    /// FORGET's <c>unique</c> is one the kernel has retired. NOTIFY_REPLY's was never the kernel's
+    /// to issue: it is the notify-unique this side chose when it sent the RETRIEVE being answered,
+    /// drawn from a private counter unrelated to the kernel's request numbering. Replying pushes a
+    /// foreign number into the kernel's completion lookup, where it can match a live request.
+    /// <para>
+    /// Latent today — nothing here sends a RETRIEVE — and live the day one is sent.
+    /// </para>
+    /// </remarks>
+    [Fact]
+    public void NotifyReplyProducesNoReplyAtAll()
+    {
+        using var harness = new DispatcherHarness(new RecordingFileSystem());
+
+        var reply = harness.Send(FuseOpCode.NotifyReply, nodeId: 0,
+            DispatcherHarness.Serialize(new FuseNotifyRetrieveIn()));
+
+        Assert.Empty(reply);
     }
 
     [Fact]

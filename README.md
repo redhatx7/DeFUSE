@@ -43,12 +43,27 @@ await session.RunAsync(cancellationToken);
 ## Try it
 
 ```bash
+examples/HelloFs/hellofs.sh          # build, mount, run 23 end-to-end checks, unmount
+examples/HelloFs/hellofs.sh run      # build, mount, and stay up until Ctrl+C
+```
+
+Both create the mount point (`examples/HelloFs/mnt` by default, or a path you pass) if it is not
+already there, and `hellofs.sh clean` detaches one left behind by a killed run.
+
+To drive it by hand instead:
+
+```bash
 mkdir -p /tmp/hellofs
-dotnet run --project examples/HelloFs -- /tmp/hellofs &
+examples/HelloFs/bin/Debug/net8.0/HelloFs /tmp/hellofs &   # after `dotnet build`
 ls -la /tmp/hellofs
 cat /tmp/hellofs/hello.txt
 fusermount3 -u /tmp/hellofs
 ```
+
+Note the binary rather than `dotnet run`: the launcher does not forward `SIGINT`, so `Ctrl+C` would
+be swallowed and the mount left behind. For the same class of reason `hellofs.sh` starts the
+filesystem in a subshell that resets the signal — a non-interactive shell starts background commands
+with `SIGINT` *ignored*, and .NET rightly honours an inherited `SIG_IGN`.
 
 Requires `/dev/fuse` to be accessible and `fusermount3` on `PATH`. The versioned libfuse soname is
 resolved automatically, so the `-devel`/`-dev` package is **not** needed.
@@ -60,16 +75,30 @@ through the kernel's own VFS.
 
 **Implemented** — INIT handshake, LOOKUP, GETATTR, READLINK, OPEN/OPENDIR, READ, READDIR,
 RELEASE/RELEASEDIR, FLUSH, STATFS, ACCESS, GETXATTR/LISTXATTR, LSEEK, FORGET/BATCH_FORGET,
-INTERRUPT, DESTROY, clean unmount.
+INTERRUPT, DESTROY, caller-identity filtering, clean unmount.
 
 **Not yet** — the write path (WRITE, SETATTR, CREATE, MKDIR, UNLINK, RENAME, …), locking, ioctl,
 poll, READDIRPLUS, and kernel notifications. Each currently answers `ENOSYS`.
 
+**Worth knowing before you build on it** — interrupts are refused, so a request sitting in a slow
+handler cannot be cancelled and blocks the calling process until that handler finishes. Handlers
+may also run concurrently: a synchronous one runs on the reader thread while an earlier
+asynchronous one's continuation runs on the thread pool, so a filesystem with mutable state needs
+its own synchronisation.
+
+### Who can reach the filesystem
+
+By default, only the user who mounted it — FUSE's own default. `MountOption.AllowOther` opens it to
+everyone; `MountOption.AllowRoot` admits root as well as the owner. The kernel understands only the
+first distinction, so the second is enforced by DeFUSE itself, before a request reaches the
+filesystem. This is derived from the mount options rather than configured separately, so the option
+given to the kernel and the rule applied to each request cannot disagree.
+
 ## Testing
 
 ```bash
-dotnet test                       # 299 tests; no mount, no root, no /dev/fuse required
-DEFUSE_INTEGRATION=1 dotnet test  # adds 3 tests that mount a real filesystem
+dotnet test                       # 399 tests; no mount, no root, no /dev/fuse required
+DEFUSE_INTEGRATION=1 dotnet test  # adds 6 tests that mount a real filesystem
 ```
 
 The offline tests are not mocks: they drive the real channel and dispatcher over a `pipe` and

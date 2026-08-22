@@ -1,6 +1,7 @@
 using System.Text;
 using DeFUSE.Abi;
 using DeFUSE.FileSystem;
+using DeFUSE.Interop;
 using DeFUSE.Mount;
 using DeFUSE.Session;
 
@@ -165,7 +166,7 @@ public class MountIntegrationTests
         }
         finally
         {
-            Directory.Delete(mountPoint, recursive: true);
+            DeleteMountPoint(mountPoint);
         }
     }
 
@@ -215,7 +216,7 @@ public class MountIntegrationTests
         }
         finally
         {
-            Directory.Delete(mountPoint, recursive: true);
+            DeleteMountPoint(mountPoint);
         }
     }
 
@@ -225,7 +226,7 @@ public class MountIntegrationTests
         using var shutdown = new CancellationTokenSource();
 
         var mount = FuseMounter.Mount(mountPoint,
-            MountOptions.Create().WithFsName("defuse-test").AsReadOnly().Build());
+            FuseMountOptions.Create().WithFsName("defuse-test").AsReadOnly().Build());
 
         var fuse = new FuseSession(mount, new TinyFileSystem());
         Task session;
@@ -234,10 +235,12 @@ public class MountIntegrationTests
         {
             session = fuse.RunAsync(shutdown.Token);
 
-            // The kernel completes the mount lazily, so the handshake lands shortly after.
-            await WaitUntil(() => fuse.Connection is not null, TimeSpan.FromSeconds(10));
+            // The kernel completes the mount lazily, so the handshake lands shortly after. Ready
+            // faults rather than hanging if it never does, which is what turns a broken mount into
+            // a failed assertion instead of a stuck test run.
+            var connection = await fuse.Ready.WaitAsync(TimeSpan.FromSeconds(10));
 
-            Assert.Equal(FuseProtocol.KernelVersion, fuse.Connection!.ProtocolMajor);
+            Assert.Equal(FuseProtocol.KernelVersion, connection.ProtocolMajor);
 
             await body();
         }
@@ -256,13 +259,13 @@ public class MountIntegrationTests
     {
         var mountPoint = Directory.CreateTempSubdirectory("defuse-test-").FullName;
 
-        var mount = FuseMounter.Mount(mountPoint, MountOptions.Create().AsReadOnly().Build());
+        var mount = FuseMounter.Mount(mountPoint, FuseMountOptions.Create().AsReadOnly().Build());
         var fuse = new FuseSession(mount, new TinyFileSystem());
 
         try
         {
             var session = fuse.RunAsync();
-            await WaitUntil(() => fuse.Connection is not null, TimeSpan.FromSeconds(10));
+            await fuse.Ready.WaitAsync(TimeSpan.FromSeconds(10));
 
             // An external `fusermount3 -u` is the normal way a mount ends. The kernel sends
             // DESTROY and then the device reports ENODEV, which must end the loop by itself
@@ -278,25 +281,153 @@ public class MountIntegrationTests
         {
             fuse.Dispose();
             mount.Dispose();
-            Directory.Delete(mountPoint, recursive: true);
+            DeleteMountPoint(mountPoint);
         }
     }
 
-    private static async Task WaitUntil(Func<bool> condition, TimeSpan timeout)
+    /// <summary>
+    /// A filesystem whose <c>Init</c> refuses the mount.
+    /// </summary>
+    /// <remarks>
+    /// The property under test is the one fuser records as a regression: a failure here has to
+    /// reach the caller <i>with nothing left mounted</i>. A mount point that survives has no
+    /// server behind it, so every process that touches it blocks forever.
+    /// </remarks>
+    private sealed class RefusingFileSystem : FuseFileSystemBase
     {
-        var deadline = DateTime.UtcNow + timeout;
+        public override ValueTask Init(FuseConnectionInfo connection) =>
+            throw new InvalidOperationException("deliberate failure from a test filesystem's Init");
+    }
 
-        while (DateTime.UtcNow < deadline)
+    [IntegrationFact]
+    public async Task AFailingInitLeavesNothingMounted()
+    {
+        var mountPoint = Directory.CreateTempSubdirectory("defuse-init-").FullName;
+
+        try
         {
-            if (condition())
+            // Both in `using`s, exactly as the failure path expects a caller to hold them: the
+            // session does not own the mount, so unwinding is what unmounts.
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
             {
-                return;
-            }
+                using var mount = FuseMounter.Mount(mountPoint,
+                    FuseMountOptions.Create().WithFsName("defuse-init").AsReadOnly().Build());
+                using var fuse = new FuseSession(mount, new RefusingFileSystem());
 
-            await Task.Delay(50);
+                await fuse.RunAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            });
+
+            Assert.False(IsMounted(mountPoint),
+                "a mount left behind by a failed Init has nothing serving it, so every access to " +
+                "it would block indefinitely");
+        }
+        finally
+        {
+            DeleteMountPoint(mountPoint);
+        }
+    }
+
+    /// <summary>
+    /// The ACL refuses a caller the kernel was willing to let through, on a real mount.
+    /// </summary>
+    /// <remarks>
+    /// Everything else about caller filtering is proved offline, against synthesised request
+    /// bytes. This is the leg that cannot be: that the uid the <i>kernel</i> puts in a request
+    /// header — from the task that actually called <c>stat(2)</c> — is the one the check reads, and
+    /// that refusing it surfaces to that caller as <c>EACCES</c> rather than as a hang.
+    /// <para>
+    /// The session is told it belongs to somebody else instead of the test running as somebody
+    /// else, which would need root and a mount the kernel opens to all users
+    /// (<c>user_allow_other</c> in <c>/etc/fuse.conf</c>). The comparison being exercised is the
+    /// same one either way.
+    /// </para>
+    /// </remarks>
+    [IntegrationFact]
+    public async Task AForeignCallerIsRefusedOnARealMount()
+    {
+        var mountPoint = Directory.CreateTempSubdirectory("defuse-acl-").FullName;
+        using var shutdown = new CancellationTokenSource();
+
+        using var mount = FuseMounter.Mount(mountPoint,
+            FuseMountOptions.Create().WithFsName("defuse-acl").AsReadOnly().Build());
+
+        // Owned by a uid this process does not have, so every request it makes reads as foreign.
+        var fuse = new FuseSession(mount.Device, mount.MountPoint, FuseSessionAcl.Owner,
+            new TinyFileSystem(), options: null, logger: null, ownerUid: 4321);
+
+        try
+        {
+            var session = fuse.RunAsync(shutdown.Token);
+            await fuse.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // LOOKUP is filtered, so the kernel's own VFS reports the refusal to the caller. The
+            // exception type is the assertion: .NET localises the message, and EACCES is the only
+            // errno that maps to this type here.
+            Assert.Throws<UnauthorizedAccessException>(
+                () => File.ReadAllBytes(Path.Combine(mountPoint, FileName)));
+
+            await shutdown.CancelAsync();
+            await session.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            fuse.Dispose();
+            mount.Dispose();
+            DeleteMountPoint(mountPoint);
+        }
+    }
+
+    /// <summary>
+    /// Teardown checks its own work: the mount table must not still list the mount point when
+    /// <see cref="FuseMount.Dispose"/> returns.
+    /// </summary>
+    /// <remarks>
+    /// <c>fuse_session_unmount</c> returns <c>void</c> and swallows every failure, so this is the
+    /// only place the outcome can be observed. Run with a file held open, which is the case that
+    /// would leave an eager unmount reporting EBUSY.
+    /// </remarks>
+    [IntegrationFact]
+    public async Task UnmountIsVerifiedAgainstTheMountTable()
+    {
+        var mountPoint = Directory.CreateTempSubdirectory("defuse-umount-").FullName;
+
+        try
+        {
+            await RunMountCycle(mountPoint, async () =>
+            {
+                await using var open = File.OpenRead(Path.Combine(mountPoint, FileName));
+                Assert.True(IsMounted(mountPoint));
+            });
+
+            Assert.False(IsMounted(mountPoint));
+        }
+        finally
+        {
+            DeleteMountPoint(mountPoint);
+        }
+    }
+
+    /// <summary>
+    /// Removes a temporary mount point, refusing to walk into one that is still mounted.
+    /// </summary>
+    /// <remarks>
+    /// A recursive delete on a mount whose server has gone away blocks in the kernel and never
+    /// returns, so a bug anywhere above would stop being a failed assertion and become a test run
+    /// that hangs forever — taking the mount point with it, which then blocks anything that reads
+    /// the containing directory. Detaching first keeps a failure diagnosable and the machine
+    /// usable.
+    /// </remarks>
+    private static void DeleteMountPoint(string mountPoint)
+    {
+        if (IsMounted(mountPoint))
+        {
+            LibC.Umount2(mountPoint, LibC.MNT_DETACH);
         }
 
-        throw new TimeoutException("Condition was not met within the timeout.");
+        if (!IsMounted(mountPoint))
+        {
+            Directory.Delete(mountPoint, recursive: true);
+        }
     }
 
     private static bool IsMounted(string path) =>

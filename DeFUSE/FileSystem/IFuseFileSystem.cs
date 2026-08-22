@@ -38,7 +38,21 @@ public interface IFuseFileSystem
     /// </param>
     ValueTask Init(FuseConnectionInfo connection);
 
-    /// <summary>Called once when the filesystem is being torn down. No reply is sent.</summary>
+    /// <summary>Called once when the filesystem is being torn down.</summary>
+    /// <remarks>
+    /// Runs during session teardown, after every other handler has finished — including
+    /// asynchronous ones whose continuations outlive the reader thread. It is therefore the one
+    /// place a filesystem may release shared state without synchronising against itself. Note that
+    /// this is <i>later</i> than the kernel's DESTROY message, which is acknowledged immediately:
+    /// DESTROY means "no further requests are coming", not "the ones already sent have finished".
+    /// <para>
+    /// Two consequences worth knowing. A session that is never disposed never runs this — the same
+    /// is already true of the handler drain. And if that drain times out, teardown continues and
+    /// this still runs, but the exclusivity above no longer holds; the session logs a warning when
+    /// that happens, and it is the only signal.
+    /// </para>
+    /// <para>An exception thrown here is logged and swallowed: there is nothing left to abort.</para>
+    /// </remarks>
     ValueTask Destroy();
 
     /// <summary>
